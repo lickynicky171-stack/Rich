@@ -13,7 +13,7 @@ local dataFolder = workspace:WaitForChild("Data")
 -- Configuration
 local ORBIT_Y = -8.5
 local UNDERGROUND_OFFSET_Y = -8.5
-local COLLECT_Y = -2.5
+local COLLECT_Y = -2.8
 local CIRCLE_DURATION = 11
 local ORBIT_RADIUS = 8
 local ANGULAR_SPEED = 2.2
@@ -32,8 +32,11 @@ local SAFE_SPOT = Vector3.new(8038, -21, 4345)
 local SAFE_GLIDE_SPEED = 120
 local SAFE_MIN_GLIDE_TIME = 1.5
 local SAFE_MAX_GLIDE_TIME = 8.0
-local WAIT_CHOICES = { 56, 58, 60 }
-local THREE_EVIDENCE_STEP = 3
+local SAFE_SPOT_WAIT = 45.9
+
+local DETECTION_HIGH_THRESHOLD = 0.65
+local DETECTION_LOW_THRESHOLD = 0.25
+local DETECTION_ACTION_COOLDOWN = 1.2
 
 local LOBBY_WAIT_SPOT = Vector3.new(314, 20, -631)
 local WORKSPACE_TP_MARKERS = {
@@ -59,10 +62,13 @@ local evidenceEspEnabled = false
 local showRadiusVisual = true
 local evidenceHighlights = {}
 
--- Named Config Storage (stored in player attributes so it works across respawns/re-executions)
+-- Named Config Storage (stored in executor file storage if available + player attributes)
 local CONFIG_STORE_ATTR = "MoneyHubNamedConfigsV3"
 local AUTOLOAD_NAME_ATTR = "MoneyHubAutoloadConfigNameV3"
 local LEGACY_CONFIG_ATTR = "DetectiveConfigAutoloadData"
+local GAMEPASS_CHOICE_ATTR = "MoneyHubForeverDetectivePassChoice"
+local GAMEPASS_ASKED_ATTR = "MoneyHubForeverDetectivePassAsked"
+local CONFIG_FILE_NAME = "MoneyHubConfigsV3_" .. tostring(player.UserId) .. ".json"
 
 local currentConfigName = "Default"
 local autoloadConfigName = "Default"
@@ -84,10 +90,12 @@ local namedConfigs = {}
 local isFirstTimeExecuting = true
 local hasPromptedGamepassThisRun = false
 
-local currentShuffledWait = WAIT_CHOICES[math.random(1, #WAIT_CHOICES)]
 local totalCollectedCount = 0
-local collectedSinceThreeMilestone = 0
 local statusText = "Idle"
+local disguiseActive = false
+local lastDetectionSequenceTime = 0
+local alwaysFloatEnabled = true
+local floatAnchorPosition = nil
 
 local statusLabelRef = nil
 local passButtonRef = nil
@@ -108,6 +116,43 @@ local function setStatus(msg)
 	end
 end
 
+local function canUseFileStorage()
+	return type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+end
+
+local function readConfigFilePayload()
+	if not canUseFileStorage() then
+		return nil
+	end
+	local okExists, exists = pcall(isfile, CONFIG_FILE_NAME)
+	if not okExists or not exists then
+		return nil
+	end
+	local okRead, raw = pcall(readfile, CONFIG_FILE_NAME)
+	if not okRead or type(raw) ~= "string" or #raw == 0 then
+		return nil
+	end
+	local okDecode, decoded = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if okDecode and type(decoded) == "table" then
+		return decoded
+	end
+	return nil
+end
+
+local function writeConfigFilePayload(payload)
+	if not canUseFileStorage() then
+		return
+	end
+	local okEncode, encoded = pcall(function()
+		return HttpService:JSONEncode(payload)
+	end)
+	if okEncode and type(encoded) == "string" then
+		pcall(writefile, CONFIG_FILE_NAME, encoded)
+	end
+end
+
 local function cloneSettingsTable(src)
 	return {
 		autoFarmEnabled = src.autoFarmEnabled == true,
@@ -119,6 +164,36 @@ local function cloneSettingsTable(src)
 		hasGamepassAsked = src.hasGamepassAsked == true,
 		hasForeverDetectivePass = src.hasForeverDetectivePass
 	}
+end
+
+local function syncForeverPassAcrossConfigs(hasPass, markAsked)
+	if markAsked == true then
+		configData.hasGamepassAsked = true
+	end
+	if hasPass ~= nil then
+		configData.hasForeverDetectivePass = (hasPass == true)
+		configData.hasGamepassAsked = true
+	end
+
+	for _, cfg in pairs(namedConfigs) do
+		if type(cfg) == "table" then
+			if configData.hasGamepassAsked == true then
+				cfg.hasGamepassAsked = true
+			end
+			if configData.hasForeverDetectivePass ~= nil then
+				cfg.hasForeverDetectivePass = configData.hasForeverDetectivePass
+			end
+		end
+	end
+
+	pcall(function()
+		if configData.hasGamepassAsked == true then
+			player:SetAttribute(GAMEPASS_ASKED_ATTR, true)
+		end
+		if configData.hasForeverDetectivePass ~= nil then
+			player:SetAttribute(GAMEPASS_CHOICE_ATTR, configData.hasForeverDetectivePass == true)
+		end
+	end)
 end
 
 local function applySettingsTable(src)
@@ -152,8 +227,13 @@ local function applySettingsTable(src)
 	configData.evidenceEspEnabled = evidenceEspEnabled
 	configData.showRadiusVisual = showRadiusVisual
 	configData.hasExecutedBefore = src.hasExecutedBefore == true
-	configData.hasGamepassAsked = src.hasGamepassAsked == true
-	configData.hasForeverDetectivePass = src.hasForeverDetectivePass
+	if src.hasGamepassAsked == true then
+		configData.hasGamepassAsked = true
+	end
+	if src.hasForeverDetectivePass ~= nil then
+		configData.hasForeverDetectivePass = src.hasForeverDetectivePass
+		configData.hasGamepassAsked = true
+	end
 
 	if updateFarmSwitchVisual then
 		updateFarmSwitchVisual(autoFarmEnabled)
@@ -170,6 +250,15 @@ local function applySettingsTable(src)
 	if radiusButtonRef then
 		radiusButtonRef.Text = "Near Player Radius: " .. tostring(detectPlayerRadius) .. " studs (Tap to change)"
 	end
+	if passButtonRef then
+		if configData.hasForeverDetectivePass == true then
+			passButtonRef.Text = "Detective Pass: HAVE IT"
+		elseif configData.hasForeverDetectivePass == false then
+			passButtonRef.Text = "Detective Pass: DON'T HAVE"
+		else
+			passButtonRef.Text = "Detective Pass: UNSET"
+		end
+	end
 end
 
 local function syncCurrentIntoConfigData()
@@ -183,9 +272,26 @@ end
 local function persistAllConfigs()
 	syncCurrentIntoConfigData()
 	namedConfigs[currentConfigName] = cloneSettingsTable(configData)
+	syncForeverPassAcrossConfigs(configData.hasForeverDetectivePass, configData.hasGamepassAsked)
+
+	local cleanConfigs = {}
+	for cfgName, cfgTbl in pairs(namedConfigs) do
+		if type(cfgName) == "string" and type(cfgTbl) == "table" then
+			cleanConfigs[cfgName] = cloneSettingsTable(cfgTbl)
+		end
+	end
+
+	writeConfigFilePayload({
+		currentConfigName = currentConfigName,
+		autoloadConfigName = autoloadConfigName,
+		autoloadEnabled = autoloadEnabled,
+		configs = cleanConfigs,
+		gamepassAsked = configData.hasGamepassAsked == true,
+		foreverDetectivePass = configData.hasForeverDetectivePass
+	})
 
 	local okStore, encodedStore = pcall(function()
-		return HttpService:JSONEncode(namedConfigs)
+		return HttpService:JSONEncode(cleanConfigs)
 	end)
 	if okStore and type(encodedStore) == "string" then
 		pcall(function()
@@ -253,6 +359,24 @@ end
 local function loadConfigsOnStartup()
 	namedConfigs = {}
 
+	local filePayload = readConfigFilePayload()
+	if type(filePayload) == "table" then
+		if type(filePayload.configs) == "table" then
+			for cfgName, cfgTbl in pairs(filePayload.configs) do
+				if type(cfgName) == "string" and type(cfgTbl) == "table" then
+					namedConfigs[cfgName] = cloneSettingsTable(cfgTbl)
+				end
+			end
+		end
+		if filePayload.gamepassAsked == true then
+			configData.hasGamepassAsked = true
+		end
+		if type(filePayload.foreverDetectivePass) == "boolean" then
+			configData.hasForeverDetectivePass = filePayload.foreverDetectivePass
+			configData.hasGamepassAsked = true
+		end
+	end
+
 	pcall(function()
 		local rawStore = player:GetAttribute(CONFIG_STORE_ATTR)
 		if type(rawStore) == "string" and #rawStore > 0 then
@@ -261,7 +385,7 @@ local function loadConfigsOnStartup()
 			end)
 			if ok and type(decoded) == "table" then
 				for cfgName, cfgTbl in pairs(decoded) do
-					if type(cfgName) == "string" and type(cfgTbl) == "table" then
+					if type(cfgName) == "string" and type(cfgTbl) == "table" and not namedConfigs[cfgName] then
 						namedConfigs[cfgName] = cloneSettingsTable(cfgTbl)
 					end
 				end
@@ -277,7 +401,9 @@ local function loadConfigsOnStartup()
 			end)
 			if ok and type(decoded) == "table" then
 				for k, v in pairs(decoded) do
-					configData[k] = v
+					if configData[k] == nil then
+						configData[k] = v
+					end
 				end
 				if not namedConfigs["Default"] then
 					namedConfigs["Default"] = cloneSettingsTable(configData)
@@ -286,24 +412,72 @@ local function loadConfigsOnStartup()
 		end
 	end)
 
+	pcall(function()
+		local savedAsked = player:GetAttribute(GAMEPASS_ASKED_ATTR)
+		local savedChoice = player:GetAttribute(GAMEPASS_CHOICE_ATTR)
+		if savedAsked == true then
+			configData.hasGamepassAsked = true
+		end
+		if type(savedChoice) == "boolean" then
+			configData.hasForeverDetectivePass = savedChoice
+			configData.hasGamepassAsked = true
+		end
+	end)
+
+	if configData.hasForeverDetectivePass == nil then
+		for _, cfg in pairs(namedConfigs) do
+			if type(cfg) == "table" and type(cfg.hasForeverDetectivePass) == "boolean" then
+				configData.hasForeverDetectivePass = cfg.hasForeverDetectivePass
+				configData.hasGamepassAsked = true
+				break
+			end
+		end
+	end
+
 	if not namedConfigs["Default"] then
 		namedConfigs["Default"] = cloneSettingsTable(configData)
 	end
 
 	local savedAutoloadName = nil
+	local savedAutoloadEnabled = nil
+	if type(filePayload) == "table" then
+		if type(filePayload.autoloadEnabled) == "boolean" then
+			savedAutoloadEnabled = filePayload.autoloadEnabled
+		end
+		if type(filePayload.autoloadConfigName) == "string" and #filePayload.autoloadConfigName > 0 then
+			savedAutoloadName = filePayload.autoloadConfigName
+		end
+		if type(filePayload.currentConfigName) == "string" and #filePayload.currentConfigName > 0 and namedConfigs[filePayload.currentConfigName] then
+			currentConfigName = filePayload.currentConfigName
+		end
+	end
+
 	pcall(function()
-		savedAutoloadName = player:GetAttribute(AUTOLOAD_NAME_ATTR)
+		local attrAutoload = player:GetAttribute(AUTOLOAD_NAME_ATTR)
+		if type(attrAutoload) == "string" then
+			if #attrAutoload > 0 then
+				savedAutoloadName = attrAutoload
+				if savedAutoloadEnabled == nil then
+					savedAutoloadEnabled = true
+				end
+			elseif savedAutoloadEnabled == nil then
+				savedAutoloadEnabled = false
+			end
+		end
 	end)
 
-	if type(savedAutoloadName) == "string" and #savedAutoloadName > 0 and namedConfigs[savedAutoloadName] then
+	if savedAutoloadEnabled == false then
+		autoloadEnabled = false
+		autoloadConfigName = savedAutoloadName or "Default"
+		if not namedConfigs[currentConfigName] then
+			currentConfigName = "Default"
+		end
+		applySettingsTable(namedConfigs[currentConfigName])
+	elseif type(savedAutoloadName) == "string" and #savedAutoloadName > 0 and namedConfigs[savedAutoloadName] then
 		autoloadEnabled = true
 		autoloadConfigName = savedAutoloadName
 		currentConfigName = savedAutoloadName
 		applySettingsTable(namedConfigs[savedAutoloadName])
-	elseif savedAutoloadName == "" then
-		autoloadEnabled = false
-		currentConfigName = "Default"
-		applySettingsTable(namedConfigs["Default"])
 	else
 		autoloadEnabled = true
 		autoloadConfigName = "Default"
@@ -311,6 +485,7 @@ local function loadConfigsOnStartup()
 		applySettingsTable(namedConfigs["Default"])
 	end
 
+	syncForeverPassAcrossConfigs(configData.hasForeverDetectivePass, configData.hasGamepassAsked)
 	isFirstTimeExecuting = not (configData.hasExecutedBefore == true)
 end
 
@@ -413,7 +588,7 @@ local function triggerGamepassAction(hasPass)
 end
 
 local function applySavedGamepassOnJoin()
-	if autoloadEnabled and configData.hasForeverDetectivePass ~= nil then
+	if configData.hasForeverDetectivePass ~= nil then
 		task.spawn(function()
 			triggerGamepassAction(configData.hasForeverDetectivePass == true)
 		end)
@@ -428,6 +603,79 @@ local function getRootPart()
 	local character = player.Character or player.CharacterAdded:Wait()
 	return character:WaitForChild("HumanoidRootPart")
 end
+
+local function getAliveRootPart()
+	local character = player.Character
+	if not character then
+		return nil
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return nil
+	end
+	if humanoid.Sit then
+		humanoid.Sit = false
+	end
+	return character:FindFirstChild("HumanoidRootPart")
+end
+
+local function setFloatAnchor(pos)
+	if typeof(pos) == "Vector3" then
+		floatAnchorPosition = pos
+	end
+end
+
+local function clearFloatAnchor()
+	floatAnchorPosition = nil
+end
+
+local function enforceAlwaysFloat()
+	if not alwaysFloatEnabled then
+		return
+	end
+
+	local char = player.Character
+	if not char then
+		return
+	end
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if not humanoid or humanoid.Health <= 0 or not hrp then
+		return
+	end
+
+	if humanoid.Sit then
+		humanoid.Sit = false
+	end
+
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart") and part.CanCollide then
+			part.CanCollide = false
+		end
+	end
+
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+
+	if floatAnchorPosition then
+		local dist = (hrp.Position - floatAnchorPosition).Magnitude
+		if dist > 0.15 then
+			hrp.CFrame = CFrame.new(floatAnchorPosition)
+		end
+	end
+end
+
+RunService.Heartbeat:Connect(function()
+	pcall(enforceAlwaysFloat)
+end)
+
+player.CharacterAdded:Connect(function(char)
+	clearFloatAnchor()
+	local hrp = char:WaitForChild("HumanoidRootPart", 10)
+	if hrp and alwaysFloatEnabled then
+		setFloatAnchor(hrp.Position)
+	end
+end)
 
 -- Visual Radius Ring so the player can clearly see the detection radius around them
 local radiusVisualPart = nil
@@ -538,6 +786,7 @@ local function getEvidenceCount()
 end
 
 local function executeCharacterResetScript()
+	clearFloatAnchor()
 	local character = player.Character
 	if character then
 		local humanoid = character:FindFirstChildOfClass("Humanoid")
@@ -578,10 +827,159 @@ local function doKeyClickKeySequence()
 	pressKey(Enum.KeyCode.Two)
 end
 
-local function shuffleWaitTime()
-	currentShuffledWait = WAIT_CHOICES[math.random(1, #WAIT_CHOICES)]
-	return currentShuffledWait
+local function isUnderMoneyGui(obj)
+	local cur = obj
+	while cur do
+		if cur.Name == "MoneyHubGui" or cur.Name == "ForeverDetectivePassPrompt" then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
 end
+
+local function hasMarkedOrDetectedBanner()
+	local playerGui = player:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then
+		return false
+	end
+
+	for _, desc in ipairs(playerGui:GetDescendants()) do
+		if desc:IsA("TextLabel") and desc.Visible and not isUnderMoneyGui(desc) then
+			local lower = string.lower(desc.Text or "")
+			if string.find(lower, "detected", 1, true)
+				or string.find(lower, "detection meter", 1, true)
+				or string.find(lower, "you have been marked", 1, true) then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function getDetectionMeterRatio()
+	local playerGui = player:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then
+		return nil
+	end
+
+	local function measureBarInsideContainer(container)
+		if not container or not container:IsA("GuiObject") then
+			return nil
+		end
+		local containerSize = container.AbsoluteSize
+		if containerSize.X <= 2 or containerSize.Y <= 2 then
+			return nil
+		end
+
+		local bestRatio = nil
+		for _, child in ipairs(container:GetDescendants()) do
+			if child:IsA("GuiObject") and child.Visible and not isUnderMoneyGui(child) then
+				local cSize = child.AbsoluteSize
+				if cSize.X > 2 and cSize.Y > 2 then
+					local nameLower = string.lower(child.Name)
+					local isFillCandidate = string.find(nameLower, "fill", 1, true)
+						or string.find(nameLower, "bar", 1, true)
+						or string.find(nameLower, "meter", 1, true)
+						or string.find(nameLower, "progress", 1, true)
+						or child:IsA("UIGradient")
+
+					if child:IsA("Frame") or child:IsA("ImageLabel") or child:IsA("ImageButton") then
+						if containerSize.Y > containerSize.X * 1.35 and cSize.Y <= containerSize.Y + 4 then
+							local ratio = math.clamp(cSize.Y / containerSize.Y, 0, 1)
+							if isFillCandidate or ratio < 0.98 then
+								if bestRatio == nil or ratio > bestRatio then
+									bestRatio = ratio
+								end
+							end
+						elseif containerSize.X > containerSize.Y * 1.35 and cSize.X <= containerSize.X + 4 then
+							local ratio = math.clamp(cSize.X / containerSize.X, 0, 1)
+							if isFillCandidate or ratio < 0.98 then
+								if bestRatio == nil or ratio > bestRatio then
+									bestRatio = ratio
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+
+		return bestRatio
+	end
+
+	local function scanContainer(container)
+		local best = nil
+		for _, desc in ipairs(container:GetDescendants()) do
+			if desc:IsA("GuiObject") and desc.Visible and not isUnderMoneyGui(desc) then
+				local combinedName = string.lower(desc.Name .. " " .. (desc.Parent and desc.Parent.Name or ""))
+				if string.find(combinedName, "detection", 1, true) or string.find(combinedName, "detected", 1, true) then
+					if desc:IsA("TextLabel") then
+						local numStr = string.match(desc.Text or "", "(%d+)%s*%%")
+						if numStr then
+							local pct = math.clamp((tonumber(numStr) or 0) / 100, 0, 1)
+							if best == nil or pct > best then
+								best = pct
+							end
+						end
+					end
+
+					local measured = measureBarInsideContainer(desc)
+					if measured == nil and desc.Parent then
+						measured = measureBarInsideContainer(desc.Parent)
+					end
+					if measured ~= nil and (best == nil or measured > best) then
+						best = measured
+					end
+				end
+			end
+		end
+		return best
+	end
+
+	local ratio = scanContainer(playerGui)
+	if ratio ~= nil then
+		return ratio
+	end
+	return scanContainer(CoreGui)
+end
+
+local function checkAndHandleDetectionMeter()
+	local ratio = getDetectionMeterRatio()
+	local markedBanner = hasMarkedOrDetectedBanner()
+	if ratio == nil and not markedBanner then
+		return
+	end
+
+	local now = os.clock()
+	if (now - lastDetectionSequenceTime) < DETECTION_ACTION_COOLDOWN then
+		return
+	end
+
+	local isHigh = (ratio ~= nil and ratio >= DETECTION_HIGH_THRESHOLD) or (markedBanner and (ratio == nil or ratio >= 0.45))
+	local isLow = (ratio ~= nil and ratio <= DETECTION_LOW_THRESHOLD and not markedBanner)
+
+	if not disguiseActive and isHigh then
+		lastDetectionSequenceTime = now
+		disguiseActive = true
+		local pctText = ratio and string.format("%d%%", math.floor(ratio * 100 + 0.5)) or "DETECTED"
+		setStatus("Detection high (" .. pctText .. ") -> putting on disguise...")
+		doKeyClickKeySequence()
+	elseif disguiseActive and isLow then
+		lastDetectionSequenceTime = now
+		disguiseActive = false
+		setStatus(string.format("Detection low (%d%%) -> removing disguise...", math.floor(ratio * 100 + 0.5)))
+		doKeyClickKeySequence()
+	end
+end
+
+task.spawn(function()
+	while true do
+		pcall(checkAndHandleDetectionMeter)
+		task.wait(0.15)
+	end
+end)
 
 local function getTargetPosition(item)
 	if not item or not item.Parent then
@@ -589,19 +987,25 @@ local function getTargetPosition(item)
 	end
 	if item:IsA("BasePart") then
 		return item.Position
+	elseif item:IsA("Attachment") then
+		return item.WorldPosition
 	elseif item:IsA("Model") then
-		return item:GetPivot().Position
-	elseif item:IsA("Folder") then
-		for _, desc in ipairs(item:GetDescendants()) do
-			if desc:IsA("BasePart") then
-				return desc.Position
-			end
+		if item.PrimaryPart then
+			return item.PrimaryPart.Position
+		end
+		local ok, pivot = pcall(function()
+			return item:GetPivot()
+		end)
+		if ok and typeof(pivot) == "CFrame" then
+			return pivot.Position
 		end
 	end
-	return nil
+	local part = item:FindFirstChildWhichIsA("BasePart", true)
+	return part and part.Position or nil
 end
 
 local function glideTo(hrp, targetPos, duration)
+	clearFloatAnchor()
 	local safeDuration = math.max(0.05, tonumber(duration) or 1)
 	local goal = { CFrame = CFrame.new(targetPos) }
 	local tween = TweenService:Create(
@@ -611,16 +1015,20 @@ local function glideTo(hrp, targetPos, duration)
 	)
 	tween:Play()
 	tween.Completed:Wait()
+	setFloatAnchor(targetPos)
+	hrp.CFrame = CFrame.new(targetPos)
 end
 
 local function moveToPosition(hrp, targetPos, speed, minTime, maxTime, forceGlide)
 	local dist = (targetPos - hrp.Position).Magnitude
 	if dist <= 1.5 then
+		setFloatAnchor(targetPos)
 		hrp.CFrame = CFrame.new(targetPos)
 		return
 	end
 
 	if not forceGlide and dist > TP_DISTANCE_THRESHOLD then
+		setFloatAnchor(targetPos)
 		hrp.CFrame = CFrame.new(targetPos)
 		return
 	end
@@ -682,6 +1090,7 @@ local function circleTarget(hrp, centerPos, duration)
 	local elapsed = 0
 	local angle = 0
 	local underY = getUndergroundY(centerPos)
+	clearFloatAnchor()
 
 	while elapsed < duration do
 		if not autoFarmEnabled or getEvidenceCount() >= MAX_EVIDENCE or shouldTpToLobbySpot() then
@@ -697,6 +1106,11 @@ local function circleTarget(hrp, centerPos, duration)
 		local orbitPos = Vector3.new(x, underY, z)
 
 		hrp.CFrame = CFrame.lookAt(orbitPos, Vector3.new(centerPos.X, underY, centerPos.Z))
+	end
+
+	local root = getAliveRootPart() or hrp
+	if root and root.Parent then
+		setFloatAnchor(root.Position)
 	end
 end
 
@@ -714,95 +1128,194 @@ local function triggerPrompt(prompt)
 	end)
 end
 
-local function findCollectPrompt(item, hrp)
+local function findCollectPrompt(item, anchorPos)
 	local targetLower = string.lower(COLLECT_PROMPT_TEXT)
+	local bestPrompt, bestDist = nil, math.huge
 
-	if item then
-		for _, desc in ipairs(item:GetDescendants()) do
+	local function scan(root, maxDist, requireCollectMatch)
+		if not root then
+			return
+		end
+		for _, desc in ipairs(root:GetDescendants()) do
 			if desc:IsA("ProximityPrompt") and desc.Enabled then
 				local action = string.lower(desc.ActionText or "")
 				local objectText = string.lower(desc.ObjectText or "")
-				if action == targetLower or objectText == targetLower or string.find(action, targetLower) then
-					return desc
-				end
-			end
-		end
-	end
+				local isCollectMatch = action == targetLower
+					or objectText == targetLower
+					or string.find(action, targetLower, 1, true) ~= nil
+					or string.find(objectText, targetLower, 1, true) ~= nil
 
-	local closestPrompt = nil
-	local closestDist = 20
-	for _, desc in ipairs(workspace:GetDescendants()) do
-		if desc:IsA("ProximityPrompt") and desc.Enabled then
-			local action = string.lower(desc.ActionText or "")
-			local objectText = string.lower(desc.ObjectText or "")
-			if action == targetLower or objectText == targetLower or string.find(action, targetLower) then
-				local parentPart = desc.Parent
-				if parentPart and parentPart:IsA("BasePart") then
-					local dist = (parentPart.Position - hrp.Position).Magnitude
-					if dist < closestDist then
-						closestDist = dist
-						closestPrompt = desc
+				if not requireCollectMatch or isCollectMatch then
+					local pPos = getTargetPosition(desc.Parent) or getTargetPosition(desc)
+					local dist = (anchorPos and pPos) and (pPos - anchorPos).Magnitude or 0
+					if (not maxDist or dist <= maxDist) and dist < bestDist then
+						bestDist = dist
+						bestPrompt = desc
 					end
 				end
 			end
 		end
 	end
 
-	return closestPrompt
+	scan(item, nil, false)
+
+	if not bestPrompt then
+		local detective = dataFolder:FindFirstChild("Detective")
+		local catchPart = detective and detective:FindFirstChild("CatchPart")
+		scan(catchPart, 14, false)
+	end
+	if not bestPrompt then
+		scan(getInstancesFolder(), 14, false)
+	end
+
+	if not bestPrompt then
+		scan(workspace, 20, true)
+	end
+
+	return bestPrompt
+end
+
+local function holdAtPosition(hrp, standPos)
+	local root = getAliveRootPart() or hrp
+	if not root or not root.Parent then
+		return
+	end
+	setFloatAnchor(standPos)
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	root.CFrame = CFrame.new(standPos)
+end
+
+local function dropBackUnderground(anchor, currentCount, beforeCount)
+	local underPos = Vector3.new(anchor.X, getUndergroundY(anchor), anchor.Z)
+	setFloatAnchor(underPos)
+	local root = getAliveRootPart()
+	if root and root.Parent then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.CFrame = CFrame.new(underPos)
+	end
+	return (currentCount or getEvidenceCount()) > beforeCount
+end
+
+local function triggerCollectPromptHeld(prompt, standPos, anchor, beforeCount, useFallback)
+	local key = (prompt and typeof(prompt.KeyboardKeyCode) == "EnumItem" and prompt.KeyboardKeyCode ~= Enum.KeyCode.Unknown)
+		and prompt.KeyboardKeyCode
+		or Enum.KeyCode.E
+
+	if prompt and prompt.Parent and prompt.Enabled then
+		if useFallback and type(fireproximityprompt) == "function" then
+			holdAtPosition(getRootPart(), standPos)
+			pcall(fireproximityprompt, prompt)
+			task.wait(0.08)
+			dropBackUnderground(anchor, getEvidenceCount(), beforeCount)
+			return
+		end
+
+		local holdDur = math.clamp(tonumber(prompt.HoldDuration) or 0.25, 0.12, 1.5)
+		pcall(function()
+			prompt:InputHoldBegin()
+		end)
+		if VirtualInputManager then
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(true, key, false, game)
+			end)
+		end
+
+		local t0 = os.clock()
+		while (os.clock() - t0) < holdDur do
+			if not autoFarmEnabled or getEvidenceCount() >= MAX_EVIDENCE or shouldTpToLobbySpot() then
+				break
+			end
+			if getEvidenceCount() > beforeCount or not prompt.Parent or not prompt.Enabled then
+				break
+			end
+			holdAtPosition(getRootPart(), standPos)
+			task.wait(0.03)
+		end
+
+		pcall(function()
+			prompt:InputHoldEnd()
+		end)
+		if VirtualInputManager then
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(false, key, false, game)
+			end)
+		end
+		dropBackUnderground(anchor, getEvidenceCount(), beforeCount)
+	elseif VirtualInputManager then
+		local t0 = os.clock()
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, key, false, game)
+		end)
+		while (os.clock() - t0) < 0.28 do
+			if not autoFarmEnabled or getEvidenceCount() >= MAX_EVIDENCE or shouldTpToLobbySpot() then
+				break
+			end
+			if getEvidenceCount() > beforeCount then
+				break
+			end
+			holdAtPosition(getRootPart(), standPos)
+			task.wait(0.03)
+		end
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(false, key, false, game)
+		end)
+		dropBackUnderground(anchor, getEvidenceCount(), beforeCount)
+	end
 end
 
 local function collectEvidence(hrp, item, targetPos)
+	if not autoFarmEnabled or getEvidenceCount() >= MAX_EVIDENCE or shouldTpToLobbySpot() then
+		return false
+	end
+
 	setStatus("Collecting evidence...")
 	local beforeCount = getEvidenceCount()
 
-	hrp.CFrame = CFrame.new(targetPos.X, COLLECT_Y, targetPos.Z)
-	task.wait(0.15)
+	local livePos = getTargetPosition(item) or targetPos
+	local prompt = findCollectPrompt(item, livePos)
+	local promptPos = prompt and (getTargetPosition(prompt.Parent) or getTargetPosition(prompt)) or nil
+	local anchor = promptPos or livePos
+	local standPos = Vector3.new(anchor.X, anchor.Y + COLLECT_Y, anchor.Z)
 
-	hrp.CFrame = CFrame.new(targetPos)
-	task.wait(0.2)
-
-	local prompt = findCollectPrompt(item, hrp)
-	if prompt then
-		triggerPrompt(prompt)
-	elseif item then
-		for _, desc in ipairs(item:GetDescendants()) do
-			if desc:IsA("ProximityPrompt") and desc.Enabled then
-				triggerPrompt(desc)
-			end
-		end
-	end
-
-	task.wait(0.25)
+	holdAtPosition(hrp, standPos)
+	task.wait(0.03)
+	triggerCollectPromptHeld(prompt, standPos, anchor, beforeCount, false)
+	task.wait(0.05)
 
 	local afterCount = getEvidenceCount()
-	local gained = afterCount > beforeCount and (afterCount - beforeCount) or 1
-	totalCollectedCount += gained
-	collectedSinceThreeMilestone += gained
-end
 
-local function handleThreeEvidenceMilestone(hrp, currentTargetPos)
-	collectedSinceThreeMilestone = 0
-	setStatus("3-evidence cycle: moving underground...")
+	if afterCount <= beforeCount and item and item.Parent and autoFarmEnabled and getEvidenceCount() < MAX_EVIDENCE and not shouldTpToLobbySpot() then
+		setStatus("Retrying evidence collection...")
+		local retryPos = getTargetPosition(item) or anchor
+		local retryPrompt = findCollectPrompt(item, retryPos) or prompt
+		local retryPromptPos = retryPrompt and (getTargetPosition(retryPrompt.Parent) or getTargetPosition(retryPrompt)) or nil
+		local retryAnchor = retryPromptPos or retryPos
+		local retryStandPos = Vector3.new(retryAnchor.X, retryAnchor.Y + COLLECT_Y, retryAnchor.Z)
 
-	local glideTarget = currentTargetPos
-	if not glideTarget then
-		local _, nearestPos = getNearestOrFurthestEvidence(hrp, false, nil)
-		glideTarget = nearestPos
-	end
-	if glideTarget then
-		moveToPosition(hrp, Vector3.new(glideTarget.X, getUndergroundY(glideTarget), glideTarget.Z), GLIDE_SPEED, MIN_GLIDE_TIME, MAX_GLIDE_TIME, false)
+		holdAtPosition(hrp, retryStandPos)
+		task.wait(0.03)
+		triggerCollectPromptHeld(retryPrompt, retryStandPos, retryAnchor, beforeCount, true)
+		task.wait(0.05)
+		afterCount = getEvidenceCount()
 	end
 
-	doKeyClickKeySequence()
-	local waitSec = shuffleWaitTime()
-	setStatus("3-evidence cycle: waiting " .. tostring(waitSec) .. "s...")
-	task.wait(waitSec)
-	doKeyClickKeySequence()
+	dropBackUnderground(anchor, afterCount, beforeCount)
 
-	local _, nearestPos = getNearestOrFurthestEvidence(hrp, false, nil)
-	if nearestPos then
-		moveToPosition(hrp, Vector3.new(nearestPos.X, getUndergroundY(nearestPos), nearestPos.Z), GLIDE_SPEED, MIN_GLIDE_TIME, MAX_GLIDE_TIME, false)
+	local gained = 0
+	if afterCount > beforeCount then
+		gained = afterCount - beforeCount
+	elseif not item or not item.Parent then
+		gained = 1
 	end
+
+	if gained > 0 then
+		totalCollectedCount += gained
+		return true
+	end
+
+	return false
 end
 
 local function findDepositPrompt(bowrider, hrp)
@@ -857,10 +1370,11 @@ local function tpAndDepositEvidence(hrp)
 	end
 
 	local mesh = bowrider:FindFirstChild(HIGHLIGHTED_MESH_NAME, true)
+	local depositPos = nil
 	if mesh and mesh:IsA("BasePart") then
-		hrp.CFrame = mesh.CFrame + Vector3.new(0, 2, 0)
+		depositPos = mesh.Position + Vector3.new(0, 2, 0)
 	elseif mesh and mesh:IsA("Model") then
-		hrp.CFrame = mesh:GetPivot() + Vector3.new(0, 2, 0)
+		depositPos = mesh:GetPivot().Position + Vector3.new(0, 2, 0)
 	else
 		setStatus("Bowrider mesh missing -> resetting...")
 		executeCharacterResetScript()
@@ -869,21 +1383,27 @@ local function tpAndDepositEvidence(hrp)
 		return "reset_and_retry"
 	end
 
+	setFloatAnchor(depositPos)
+	hrp.CFrame = CFrame.new(depositPos)
+
 	task.wait(DEPOSIT_WAIT_TIME)
 	setStatus("Submitting evidence...")
 
 	local startTime = os.clock()
 	while (os.clock() - startTime) < DEPOSIT_TIMEOUT do
 		if getEvidenceCount() < MAX_EVIDENCE then
+			clearFloatAnchor()
 			return "submitted"
 		end
 
 		local currentRoot = getRootPart()
 		if mesh and mesh:IsA("BasePart") then
-			currentRoot.CFrame = mesh.CFrame + Vector3.new(0, 2, 0)
+			depositPos = mesh.Position + Vector3.new(0, 2, 0)
 		elseif mesh and mesh:IsA("Model") then
-			currentRoot.CFrame = mesh:GetPivot() + Vector3.new(0, 2, 0)
+			depositPos = mesh:GetPivot().Position + Vector3.new(0, 2, 0)
 		end
+		setFloatAnchor(depositPos)
+		currentRoot.CFrame = CFrame.new(depositPos)
 
 		local prompt = findDepositPrompt(bowrider, currentRoot)
 		if prompt then
@@ -893,6 +1413,7 @@ local function tpAndDepositEvidence(hrp)
 		task.wait(0.6)
 
 		if getEvidenceCount() < MAX_EVIDENCE then
+			clearFloatAnchor()
 			return "submitted"
 		end
 	end
@@ -908,11 +1429,16 @@ local function handleSafeSpot()
 	local hrp = getRootPart()
 	setStatus("8/8 full -> gliding to safe spot...")
 	moveToPosition(hrp, SAFE_SPOT, SAFE_GLIDE_SPEED, SAFE_MIN_GLIDE_TIME, SAFE_MAX_GLIDE_TIME, true)
+	setFloatAnchor(SAFE_SPOT)
+	hrp.CFrame = CFrame.new(SAFE_SPOT)
 	doKeyClickKeySequence()
 
-	local waitSec = shuffleWaitTime()
-	setStatus("Safe spot waiting " .. tostring(waitSec) .. "s...")
-	task.wait(waitSec)
+	local t0 = os.clock()
+	while (os.clock() - t0) < SAFE_SPOT_WAIT do
+		setFloatAnchor(SAFE_SPOT)
+		setStatus(string.format("Safe spot waiting %.1fs...", math.max(0, SAFE_SPOT_WAIT - (os.clock() - t0))))
+		task.wait(0.25)
+	end
 	doKeyClickKeySequence()
 
 	tpAndDepositEvidence(hrp)
@@ -1095,8 +1621,13 @@ task.spawn(function()
 	end
 end)
 
+local function hasRememberedGamepassChoice()
+	return type(configData.hasForeverDetectivePass) == "boolean"
+		or configData.hasGamepassAsked == true
+end
+
 local function promptForeverDetectiveGamepassIfNeeded(onAnswered)
-	if hasPromptedGamepassThisRun or not isFirstTimeExecuting or shouldTpToLobbySpot() then
+	if hasPromptedGamepassThisRun or hasRememberedGamepassChoice() or not isFirstTimeExecuting or shouldTpToLobbySpot() then
 		if onAnswered then
 			onAnswered(configData.hasForeverDetectivePass)
 		end
@@ -1201,6 +1732,22 @@ local function getPassButtonText()
 		return "Detective Pass: DON'T HAVE"
 	end
 	return "Detective Pass: UNSET"
+end
+
+local function disableOtherPlayerGuisAfterDelay(hubGui, delaySeconds)
+	task.delay(delaySeconds or 8, function()
+		local playerGui = player:FindFirstChild("PlayerGui")
+		if not playerGui then
+			return
+		end
+		for _, gui in ipairs(playerGui:GetChildren()) do
+			if gui ~= hubGui and (gui:IsA("ScreenGui") or gui:IsA("GuiBase2d")) then
+				pcall(function()
+					gui.Enabled = false
+				end)
+			end
+		end
+	end)
 end
 
 local function createMoneyGui()
@@ -1765,6 +2312,8 @@ local function createMoneyGui()
 		windowFrame.Visible = true
 		reopenButton.Visible = false
 	end)
+
+	disableOtherPlayerGuisAfterDelay(hubGui, 8)
 end
 
 createMoneyGui()
@@ -1780,6 +2329,7 @@ local function runLoop()
 		elseif shouldTpToLobbySpot() then
 			setStatus("Workspace match -> TP to (314, 20, -631)")
 			if (hrp.Position - LOBBY_WAIT_SPOT).Magnitude > 3 then
+				setFloatAnchor(LOBBY_WAIT_SPOT)
 				hrp.CFrame = CFrame.new(LOBBY_WAIT_SPOT)
 			end
 			task.wait(1)
@@ -1822,10 +2372,6 @@ local function runLoop()
 					if autoFarmEnabled and getEvidenceCount() < MAX_EVIDENCE and item.Parent and not shouldTpToLobbySpot() then
 						targetPos = getTargetPosition(item) or targetPos
 						collectEvidence(hrp, item, targetPos)
-
-						if collectedSinceThreeMilestone >= THREE_EVIDENCE_STEP then
-							handleThreeEvidenceMilestone(hrp, targetPos)
-						end
 					end
 				else
 					setStatus("Waiting for evidence instances...")
